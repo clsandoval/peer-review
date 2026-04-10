@@ -113,3 +113,234 @@ Merge the claims into a unified `claims_index.json`:
 Write `<OUTPUT_DIR>/claims_index.json`.
 
 Print status to the user: "Extracted N claims (M unique after dedup). Proceeding to structural review."
+
+## Step 3: Structural Review
+
+Read the reviewer prompt template and all three knowledge files:
+
+```
+Read ~/.claude/skills/peer-review/prompts/reviewer.md
+Read ~/.claude/skills/peer-review/knowledge/review-rubric.md
+Read ~/.claude/skills/peer-review/knowledge/common-flaws.md
+Read ~/.claude/skills/peer-review/knowledge/methodology.md
+```
+
+### 3a. Build reviewer prompts
+
+For each of the 5 roles, fill the reviewer template:
+
+| Role | Scope |
+|------|-------|
+| claim-verifier | Rigor, Reproducibility |
+| methodology-auditor | Rigor, Reproducibility |
+| novelty-assessor | Novelty, Related Work |
+| clarity-evaluator | Clarity |
+| significance-assessor | Significance |
+
+Placeholders to fill:
+- `<ROLE>` → role name
+- `<SCOPE>` → dimensions
+- `<PAPER_TITLE>` → paper title
+- `<DOMAIN>` → paper domain
+- `<PAPER_TEXT>` → full paper text
+- `<CLAIMS_INDEX>` → contents of `claims_index.json`
+- `<REVIEW_RUBRIC>` → contents of `knowledge/review-rubric.md`
+- `<COMMON_FLAWS>` → contents of `knowledge/common-flaws.md`
+- `<METHODOLOGY>` → contents of `knowledge/methodology.md`
+
+### 3b. Dispatch all reviewers in parallel
+
+**Claude reviewers:** Spawn 5 Claude subagents (one per role) using the Agent tool. Launch all 5 in a single message so they run in parallel:
+
+```
+Agent({ description: "Review: claim-verifier", prompt: "<filled template>" })
+Agent({ description: "Review: methodology-auditor", prompt: "<filled template>" })
+Agent({ description: "Review: novelty-assessor", prompt: "<filled template>" })
+Agent({ description: "Review: clarity-evaluator", prompt: "<filled template>" })
+Agent({ description: "Review: significance-assessor", prompt: "<filled template>" })
+```
+
+**CLI reviewers:** For each CLI + model pair, dispatch all 5 roles as background Bash processes:
+
+```bash
+cat <<'PROMPT_EOF' | <cli> <model_flag> > <OUTPUT_DIR>/reviews/<role>-<cli_name>.md &
+<filled template>
+PROMPT_EOF
+```
+
+Repeat for all 5 roles per CLI. Use `run_in_background: true` on each Bash call.
+
+### 3c. Collect results
+
+Save Claude subagent outputs to `<OUTPUT_DIR>/reviews/<role>-claude.md`.
+CLI outputs are already written to their files by the background processes.
+
+Print status: "All N reviewers complete. Consolidating reviews."
+
+## Step 4: Consolidation
+
+Read the consolidator prompt template:
+
+```
+Read ~/.claude/skills/peer-review/prompts/consolidator.md
+```
+
+### 4a. Build consolidation prompt
+
+Fill the template:
+- `<ALL_REVIEWS>` → concatenate all review files from `<OUTPUT_DIR>/reviews/`, each prefixed with a `## <filename>` header
+- `<CLAIMS_INDEX>` → contents of `claims_index.json`
+
+### 4b. Dispatch consolidator
+
+Spawn a Claude subagent:
+
+```
+Agent({
+  description: "Consolidate reviews",
+  prompt: "<filled consolidator template>"
+})
+```
+
+Save output to `<OUTPUT_DIR>/consolidation.md`.
+
+Read the consolidation output. Identify the most severe disagreements — these inform discussion.
+
+## Step 5: Discussion Rounds
+
+If `max_discussion_rounds` is 0, skip to Step 6.
+
+For each round (1 to max_discussion_rounds):
+
+### 5a. Check if discussion is needed
+
+Read `consolidation.md` (or previous round's updated consolidation). If no Critical or Major disagreements remain, skip remaining rounds and proceed to Step 6.
+
+Print: "No significant disagreements remain. Skipping remaining discussion rounds."
+
+### 5b. Construct challenges
+
+For each reviewer involved in a Critical or Major disagreement, construct a targeted challenge:
+
+```
+DISCUSSION ROUND <N>
+
+Your original review is below.
+All other reviewers' reviews are below.
+
+CHALLENGES DIRECTED AT YOU:
+
+Challenge 1: Claim <ID> (<Dimension>)
+You assessed <ID> as "<verdict>" based on <evidence>.
+<Other reviewer role> (<other model>) flags that <opposing assessment>.
+<1-3 specific questions>
+
+YOUR ORIGINAL REVIEW:
+<original review text>
+
+ALL OTHER REVIEWS:
+<all review texts>
+
+PAPER TEXT:
+<paper text>
+
+CLAIMS INDEX:
+<claims index>
+
+Respond to each challenge. Update your assessments if warranted. Do NOT simply agree — reason independently.
+```
+
+### 5c. Dispatch discussion reviewers
+
+Same dispatch pattern as Step 3: Claude subagents for Claude reviewers, CLI processes for CLI reviewers. Only re-dispatch reviewers who have active challenges.
+
+Save outputs to `<OUTPUT_DIR>/discussion/round-<N>/<role>-<model>.md`.
+Write `<OUTPUT_DIR>/discussion/round-<N>/challenges.md` with the challenges sent.
+
+### 5d. Re-consolidate
+
+If another round remains, run consolidation again on the updated reviews to check remaining disagreements.
+
+## Step 6: Final Report
+
+Read the reporter prompt template:
+
+```
+Read ~/.claude/skills/peer-review/prompts/reporter.md
+```
+
+### 6a. Build reporter prompt
+
+Fill the template:
+- `<PAPER_TITLE>` → paper title
+- `<CLAIMS_INDEX>` → claims index JSON
+- `<ALL_REVIEWS>` → all review files (including discussion updates if any)
+- `<CONSOLIDATION>` → final consolidation output
+- `<DISCUSSION_RESULTS>` → discussion round outputs, or "No discussion rounds were conducted." if skipped
+
+### 6b. Dispatch reporter
+
+Spawn a Claude subagent:
+
+```
+Agent({
+  description: "Generate final report",
+  prompt: "<filled reporter template>"
+})
+```
+
+### 6c. Save outputs
+
+Extract the report.md content and report.json code block from the reporter's output.
+
+Write:
+- `<OUTPUT_DIR>/report.md`
+- `<OUTPUT_DIR>/report.json`
+
+Update `<OUTPUT_DIR>/config.json` with `"completed_at": "<ISO timestamp>"`.
+
+### 6d. Present results
+
+Print to the user:
+
+```
+## Peer Review Complete
+
+**Paper:** <title>
+**Recommendation:** <recommendation>
+**Confidence:** <confidence>
+
+**Output directory:** <OUTPUT_DIR>/
+
+Key files:
+- report.md — Full editorial report
+- report.json — Machine-readable structured data
+- claims_index.json — Extracted claims
+- reviews/ — Individual reviewer outputs
+- consolidation.md — Cross-review analysis
+```
+
+---
+
+## Critical Rules
+
+### Never Fabricate
+
+- Do NOT invent reviewer assessments not produced by actual agents
+- Do NOT fabricate claim evaluations
+- Do NOT generate a recommendation not supported by actual reviews
+- When something is unclear, say so
+
+### Never Force Consensus
+
+- Do NOT average opposing positions
+- Do NOT dismiss minority views
+- Report disagreements honestly
+
+### All 5 Roles Are Mandatory
+
+Every paper gets all 5 structural reviewer roles. Do not skip, merge, or reduce roles.
+
+### Discussion Round Limits
+
+Respect the user's configured max. If disagreements persist after all rounds, report them as genuine signal. Do not force convergence.
